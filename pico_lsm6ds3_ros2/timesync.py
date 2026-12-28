@@ -62,16 +62,19 @@ class TimestampMapper:
         (the Pico restarted, or a long outage).
     max_latency: seconds; an arrival this much later than its stamp restarts the mapping (the
         host clock stepped forward, or the estimate is stale).
+    max_early: seconds; an arrival this much earlier than its stamp restarts the mapping (the
+        host clock stepped backwards). Much more than the latency varies.
     """
 
     def __init__(self, window=5.0, drift_window=60.0, block=1.0, min_blocks=5,
-                 max_step=1.0, max_latency=0.5):
+                 max_step=1.0, max_latency=0.5, max_early=0.1):
         self.window = window
         self.drift_window = drift_window
         self.block = block
         self.min_blocks = min_blocks
         self.max_step_us = int(max_step * 1e6)
         self.max_latency = max_latency
+        self.max_early = max_early
         self.resets = 0            # restarts forced by the data (not reset() calls)
         self.reset()
 
@@ -118,8 +121,8 @@ class TimestampMapper:
     def update(self, raw_timestamp, host_time):
         """raw_timestamp: the report's timestamp field (us mod 2^31). host_time: arrival, s.
 
-        Returns the stamp in host seconds. After a restart (see max_step, max_latency) the
-        mapping starts again from this report."""
+        Returns the stamp in host seconds. After a restart (see max_step, max_latency,
+        max_early) the mapping starts again from this report."""
         if self.host0 is None:
             self.host0 = host_time
         dev_us = self.unwrap(raw_timestamp)
@@ -130,6 +133,11 @@ class TimestampMapper:
         host = host_time - self.host0
         offset = host - dev
         self.count += 1
+
+        # Before this report gets into the fit, which would follow it.
+        if self.intercept is not None and self.offset_at(dev) - offset > self.max_early:
+            self._restart()
+            return self.update(raw_timestamp, host_time)
 
         self.recent.push(dev, offset)
         self._block(dev, offset)

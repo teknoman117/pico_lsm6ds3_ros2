@@ -109,3 +109,25 @@ def test_bias_estimator_restarts_on_motion():
         b.update(t, rest(rng, t)[0], True)
         t += DT
     assert not b.initialized               # needs 2.5 s of continuous rest
+
+
+def test_odom_outage_is_not_rest():
+    for back_at in (20.0, -20.0):          # the messages return later, or the clock stepped back
+        d = OdomStationaryDetector(hold=1.0, timeout=0.5)
+        for i in range(100):
+            d.update(i * 0.02, 0.0, 0.0, 0.0)
+        assert d.stationary(1.98)
+        d.update(back_at, 0.0, 0.0, 0.0)
+        assert not d.stationary(back_at)   # it may have moved: the hold time starts again
+        for i in range(51):
+            d.update(back_at + i * 0.02, 0.0, 0.0, 0.0)
+        assert d.stationary(back_at + 1.0 + 1e-6)
+
+
+def test_bias_estimator_reset():
+    b = GyroBiasEstimator(init_duration=0.1)
+    for i in range(100):
+        b.update(i * DT, BIAS, True)
+    assert b.initialized
+    b.reset()
+    assert not b.initialized and b.bias == [0.0, 0.0, 0.0]

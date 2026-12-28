@@ -147,7 +147,7 @@ class ImuDriver(Node):
     # --- odometry ---------------------------------------------------------------------------
 
     def _on_odom(self, msg):
-        t = self.get_clock().now().nanoseconds * 1e-9
+        t = time.time()  # the clock of the event stamps, also if ROS time is simulated
         tw = msg.twist.twist
         self.odom_still.update(t, tw.linear.x, tw.linear.y, tw.angular.z)
 
@@ -230,9 +230,8 @@ class ImuDriver(Node):
         assembler = ReportAssembler(self._initial_values(dev))
         self.timesync.reset()
         self.sequence.reset()
-        self.imu_still.reset()
+        self._restart_bias()
         self.connected = True
-        self.start_wall = time.monotonic()
         next_temp = 0.0
 
         while not self.stop.is_set():
@@ -252,12 +251,20 @@ class ImuDriver(Node):
                     assembler.resync(self._initial_values(dev))
                 if report is not None:
                     self._handle(report)
-                    if self.temp_pub is not None and report.host_time >= next_temp \
+                    now = time.monotonic()  # the host clock can step
+                    if self.temp_pub is not None and now >= next_temp \
                             and not report.flags & FLAG_ERROR:
-                        next_temp = report.host_time + 1.0 / max(self.temperature_rate, 1e-3)
+                        next_temp = now + 1.0 / max(self.temperature_rate, 1e-3)
                         self._publish_temperature(report)
 
     # --- reports ----------------------------------------------------------------------------
+
+    def _restart_bias(self):
+        """The offset of the gyro changes at every power-up. An old bias would not only be wrong:
+        at rest, the detector would take the difference for a slow turn, and never correct it."""
+        self.bias.reset()
+        self.imu_still.reset()
+        self.start_wall = time.monotonic()
 
     def _handle(self, r):
         log = self.get_logger()
@@ -270,6 +277,7 @@ class ImuDriver(Node):
                         throttle_duration_sec=5.0)
         if self.sequence.restarts != restarts:
             log.warning('sequence went backwards: the Pico restarted', throttle_duration_sec=5.0)
+            self._restart_bias()
         self.last_flags = r.flags
         for bit in self.flag_counts:
             if r.flags & bit:

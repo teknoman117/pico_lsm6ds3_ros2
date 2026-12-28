@@ -4,10 +4,11 @@ ROS 2 (Jazzy) driver for a Raspberry Pi Pico (or Pico 2) with an LSM6DS3 / LSM6D
 running the [pico-lsm6ds3-hid](https://github.com/teknoman117/pico-lsm6ds3-hid) firmware,
 which shows up on the host as a USB HID device. The package has three parts:
 
-- **`driver`** reads the device through evdev and publishes `sensor_msgs/Imu` on
+- **The driver** reads the device through evdev and publishes `sensor_msgs/Imu` on
   `imu/data_raw` (angular velocity and linear acceleration, no orientation). The stamps come
   from the Pico's clock, and the node removes the gyro bias. It also publishes the temperature
-  and `/diagnostics`.
+  and `/diagnostics`. It is a C++ component, so it can share a process with other nodes; there
+  is a Python version too (see [C++ and Python](#c-and-python)).
 - **Fusion:** [`imu_filter_madgwick`](https://github.com/CCNYRoboticsLab/imu_tools) computes
   full 3D orientation from the gyro and accelerometer, with no magnetometer, and publishes
   `imu/data`.
@@ -59,8 +60,8 @@ evdev also has these advantages:
 - The event node is accessible to the `input` group. The hidraw node is root-only unless you
   add a udev rule.
 - Each packet comes with a kernel timestamp, taken when the USB transfer completed, on the
-  clock ROS uses (`CLOCK_REALTIME`). That makes a better arrival time than the moment a Python
-  read returns.
+  clock ROS uses (`CLOCK_REALTIME`). That makes a better arrival time than the moment a read
+  returns.
 - Reconnecting is simple.
 
 evdev has two known pitfalls, and the driver handles both:
@@ -77,6 +78,50 @@ evdev has two known pitfalls, and the driver handles both:
    with `evtest`). The node still checks at startup. If any axis has fuzz or flat, it logs a
    warning and, with `zero_fuzz` set (the default), sets both to 0 with `EVIOCSABS`. That needs
    the event node opened read-write.
+
+## C++ and Python
+
+The driver exists twice, with the same node name, topics, parameters, diagnostics and log
+messages:
+
+| | Run it | |
+|---|---|---|
+| C++ | component `pico_lsm6ds3_ros2::ImuDriver`, or `ros2 run pico_lsm6ds3_ros2 driver_node` | the default in `imu.launch.py` |
+| Python | `ros2 run pico_lsm6ds3_ros2 driver` | the original, always its own process: a fallback, and a reference to compare with |
+
+As a component, the C++ driver runs in one process with Madgwick and any other components, and
+hands them its messages without serialising them. It is made for sharing a process:
+
+- A thread of its own reads the device. It sleeps in the kernel until a report arrives, the
+  device is unplugged or the node is unloaded, so nothing is polled and the container's executor
+  never waits for the device. The executor only runs the diagnostics (1 Hz) and, if used, the
+  odometry callback.
+- It can be loaded into and unloaded from a running container of any kind
+  (`component_container`, `_mt` or `_isolated`).
+- An invalid parameter makes loading fail; it does not end the container.
+
+Measured at 210 Hz with a virtual device, on a busy x86 laptop (so the numbers are rough), not on
+a Raspberry Pi, in percent of one core over 20 s:
+
+| | CPU | Memory |
+|---|---|---|
+| Python driver and Madgwick, two processes | 9 to 13 % | 87 MB |
+| C++ driver and Madgwick, one container | 3 to 4 % | 29 MB |
+| Python driver alone | 4 to 7 % | 62 MB |
+| `driver_node` alone | 0.8 to 1.5 % | 23 MB |
+
+They differ in a few details:
+
+- The C++ driver refuses to start with values that the Python driver only fails on later, in its
+  reader thread: fewer than 3 variances, a negative `time_sync_window`,
+  `time_sync_drift_window` or `stationary_window`. It also refuses a `reconnect_interval` of 0
+  or less, which makes the Python driver retry without a pause.
+- While no reports arrive, the Python driver checks twice a second that the device's path still
+  exists. The C++ driver relies on the kernel, which tells it when the device is removed.
+
+The logic is in ROS-free files, one for one: `report`, `timesync` and `stationary`, as `.cpp` in
+`src/` and as `.py` in `pico_lsm6ds3_ros2/`. A change to one belongs in the other as well;
+`test_cpp_matches_python.py` fails if they drift apart.
 
 ## Topics
 
@@ -138,6 +183,8 @@ yaw with, so the driver removes the bias itself:
   opens: 1 s for the stationary window to fill, then 2.5 s of averaging. If the IMU never
   comes to rest, the driver publishes uncorrected rates after `bias_init_timeout`, with a
   warning.
+- **After a reconnection or a restart of the Pico**, it does the same again. The old bias would not
+  only be wrong: at rest, the difference looks like a slow turn, so it would never be corrected.
 - **Afterwards**, while stationary, the bias follows the gyro with a first-order filter
   (`bias_time_constant`), so slow drift with temperature is tracked.
 - **Stationary** means one of three things, set by `stationary_source`:
@@ -146,7 +193,7 @@ yaw with, so the driver removes the bias itself:
     `stationary_gyro_mean` of the current bias. A slow, steady turn has no more variance than
     rest, so the mean check is what catches it.
   - `odom`: the wheel odometry's twist has been near zero for `odom_hold_time`, and its last
-    message is fresh.
+    message is fresh. After an outage, `odom_hold_time` starts again.
   - `both`: both of the above must agree. This is the safer choice on a robot.
 
   On a workstation there is no odometry, so `imu` (the default) works there on its own.
@@ -192,8 +239,12 @@ mapped to ROS time. Arrival time is never used as the stamp:
    is redone once per block.
 4. `stamp = device_time + offset estimate`. A report that arrives earlier than the estimate
    allows lowers the line at once, so a stamp is never later than its arrival. Stamps are kept
-   strictly increasing. An arrival more than 0.5 s after its stamp (a host clock step) restarts
-   the mapping.
+   strictly increasing. An arrival more than 0.5 s after its stamp, or more than 0.1 s before it,
+   means that the host clock stepped, and restarts the mapping.
+
+After a host clock step *backwards*, the stamps step back too: they follow ROS time. A smaller
+step, of up to 0.1 s, does not restart the mapping. The stamps then stand still for that long, and
+their error fades as the step leaves the drift window (a minute).
 
 Measured result: over 60 s, the steps between stamps vary by 0.8 µs (standard deviation),
 against 0.94 ms for the arrival times. Stamps sit about 0.9 ms before the kernel's receive
@@ -209,8 +260,8 @@ time.
     diagnostics go to ERROR.
 - **Diagnostics** also report the rate, bias, clock drift, latency, fuzz and connection state.
 - **Reconnect:** if the device is unplugged, the driver logs it and retries every
-  `reconnect_interval`. When the device returns, it resumes with a fresh time mapping and keeps
-  the bias estimate.
+  `reconnect_interval`. When the device returns, or the Pico restarts, it starts with a fresh time
+  mapping and measures the bias again, as at startup: nothing is published until that is done.
 
 ## Fusion
 
@@ -236,11 +287,41 @@ and `rviz_imu_plugin` comes from the same repository.
 ```bash
 # driver + fusion
 ros2 launch pico_lsm6ds3_ros2 imu.launch.py [device:=/dev/input/by-id/...] [frame_id:=imu_link] \
-    [publish_tf:=false] [fixed_frame:=odom] [stationary_source:=imu|odom|both]
+    [publish_tf:=false] [fixed_frame:=odom] [stationary_source:=imu|odom|both] \
+    [namespace:=] [container:=/name] [driver:=cpp|python]
 
 # standalone validation: the above with publish_tf:=true, a static world -> odom and RViz
 ros2 launch pico_lsm6ds3_ros2 validation.launch.py [device:=...] [rviz:=true]
 ```
+
+### Processes
+
+`imu.launch.py` runs the driver and Madgwick as components, with intra-process communication:
+
+| `driver` | `container` | |
+|---|---|---|
+| `cpp` (default) | empty (default) | both in a container of their own, `imu_container` |
+| `cpp` | `/name` | both in the running container `/name` |
+| `python` | empty | two separate processes |
+| `python` | `/name` | the driver as a separate process, Madgwick in `/name` |
+
+- `container` is the container's full name; `namespace` applies to the two nodes, not to it. If
+  the container is not running yet, the launch waits for it.
+- Any kind of container will do. `imu_container` is the plain, single-threaded one. In a
+  container shared with slow callbacks, use `component_container_isolated`, so that they do not
+  hold up Madgwick. The driver's own messages are not affected: its thread publishes them.
+- The nodes stay loaded in a shared container when this launch stops before the container does.
+  `ros2 component unload` removes them.
+- `validation.launch.py` takes `container` and `driver` too.
+
+To load the driver by hand, with the intra-process option:
+
+```bash
+ros2 component load /name pico_lsm6ds3_ros2 pico_lsm6ds3_ros2::ImuDriver \
+    -e use_intra_process_comms:=true -p stationary_source:=odom
+```
+
+### Validation
 
 `validation.launch.py` builds this TF chain:
 
@@ -269,9 +350,30 @@ docker compose -f docker/compose.workstation.yaml --profile imu up
 colcon test --packages-select pico_lsm6ds3_ros2 && colcon test-result --verbose
 ```
 
-The tests are pure Python (pytest) and need no device. They cover the scaling, report assembly
-from evdev events, sequence gaps, the timestamp unwrap, offset and drift estimation, stationary
-detection, and the bias estimate.
+The tests need no device:
+
+- pytest and gtest versions of the same cases, for the Python and the C++ logic: the scaling,
+  report assembly from evdev events, sequence gaps, the timestamp unwrap, offset and drift
+  estimation, stationary detection, and the bias estimate.
+- `test_cpp_matches_python.py` feeds one synthetic event stream to both and compares every
+  message. The stream has clock drift, motion, a sequence gap, a buffer overflow, firmware flags,
+  a Pico restart, host clock steps and a reconnection.
+- `clang_format` checks the C++ code style (`.clang-format`, ROS 2's own) if `clang-format` is
+  installed; `clang-format -i src/*.?pp test/*.?pp` applies it.
+- `test_imu_driver` runs the component without a device: invalid parameters, a prompt stop, and
+  unloading while other threads run its callbacks.
+
+One more test runs both drivers on a virtual device made with uinput, and compares what they
+publish and log, also when it is unplugged. It is skipped by default, because it adds an input
+device to the machine while it runs. It needs access to `/dev/uinput` and the installed package:
+
+```bash
+source install/setup.bash
+PICO_LSM6DS3_UINPUT=1 colcon test --packages-select pico_lsm6ds3_ros2 --ctest-args -R virtual
+```
+
+`test/virtual_imu.py` also works on its own, to try the drivers and the launch files without an
+IMU.
 
 ## License
 

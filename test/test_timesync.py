@@ -89,12 +89,13 @@ def test_restart_on_device_reset():
     assert abs(out[-1][1] - out[-1][0]) < 2e-3
 
 
-def test_restart_on_host_clock_step():
+@pytest.mark.parametrize('step', [2.0, -0.25, -3.0, -60.0])
+def test_restart_on_host_clock_step(step):
     m = TimestampMapper()
-    simulate(m, 500)
+    simulate(m, 5000)
     resets = m.resets
-    # The host clock jumps forward 2 s: arrivals are much later than the stamps.
-    out = simulate(m, 500, start_raw=500 * PERIOD_US, offset=1.8e9 + 2.0,
-                   start_host_dev=500 * PERIOD_US * 1e-6)
+    # Forward: arrivals are much later than the stamps. Backwards: before them.
+    out = simulate(m, 500, start_raw=5000 * PERIOD_US, offset=1.8e9 + step,
+                   start_host_dev=5000 * PERIOD_US * 1e-6)
     assert m.resets == resets + 1
-    assert abs(out[-1][1] - out[-1][0]) < 2e-3
+    assert all(abs(stamp - true) < 2e-3 for true, stamp, _ in out)

@@ -91,6 +91,8 @@ class OdomStationaryDetector:
         self.last_msg = None
 
     def update(self, t, vx, vy, wz):
+        if self.last_msg is not None and not 0.0 <= t - self.last_msg <= self.timeout:
+            self.still_since = None     # nobody knows what it did in between
         self.last_msg = t
         still = math.hypot(vx, vy) <= self.linear and abs(wz) <= self.angular
         if not still:
@@ -114,6 +116,10 @@ class GyroBiasEstimator:
     def __init__(self, init_duration=2.5, time_constant=10.0):
         self.init_duration = init_duration
         self.time_constant = time_constant
+        self.reset()
+
+    def reset(self):
+        """Forget the bias, and average it again as at startup."""
         self.bias = [0.0, 0.0, 0.0]
         self.initialized = False
         self._clear()
