@@ -16,7 +16,7 @@ namespace pico_lsm6ds3_ros2
 {
 
 /// Stationary when, over the last `window` seconds, every gyro and accel axis's standard
-/// deviation is below its threshold and (once a bias is known) every gyro axis's mean is within
+/// deviation is at most its threshold and (once a bias is known) every gyro axis's mean is within
 /// `gyro_mean` of the bias. The mean check catches slow, steady rotation, which has no more
 /// variance than rest.
 class ImuStationaryDetector

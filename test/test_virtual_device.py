@@ -85,6 +85,8 @@ def normalize(log):
         m = re.match(r'\[(INFO|WARN|ERROR)\] \[[\d.]+\] \[pico_lsm6ds3_driver\]: (.*)', line)
         if m:
             text = re.sub(r'-?\d+\.\d+(e-\d+)?', 'N', m[2])
+            # The Python driver also looks for the path itself, and can be first to notice.
+            text = text.replace('device node removed', 'No such device')
             text = re.sub(r'\d+ report\(s\) lost \(sequence gap\); \d+', 'N lost; N', text)
             out.append((m[1], re.sub(r'event\d+|/\S*/imu\b', 'DEVICE', text)))
     return out
@@ -140,13 +142,18 @@ def test_driver(executable, imu, listener):
         # The bias changes at every power-up, so it is measured again.
         expect('restart', b'\x01', 'estimating the gyro bias')
         expect('resume', b'\x00', 'ok', 8.0)
-        expect('burst 200', b'\x01', r'lost \d+ reports')       # SYN_DROPPED
+        # SYN_DROPPED. A driver that runs can be fast enough to empty the queue meanwhile.
+        os.killpg(driver.pid, signal.SIGSTOP)
+        imu('burst 200')
+        time.sleep(0.5)
+        os.killpg(driver.pid, signal.SIGCONT)
+        expect('resume', b'\x01', r'lost \d+ reports')
         expect('silence', b'\x02', 'no reports')
         # Unplugged while silent: only the kernel's hang-up tells.
         expect('unplug', b'\x02', 'device not connected', 2.5)
         listener.imu.clear()
         expect('plug\nresume', b'\x00', 'ok', 8.0)
-        assert listener.imu
+        assert listener.wait(lambda: listener.imu, 2)
         assert {v.key: v.value for v in listener.status().values}['time sync restarts'] == '1'
     finally:
         start = time.monotonic()

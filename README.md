@@ -375,6 +375,11 @@ PICO_LSM6DS3_UINPUT=1 colcon test --packages-select pico_lsm6ds3_ros2 --ctest-ar
 `test/virtual_imu.py` also works on its own, to try the drivers and the launch files without an
 IMU.
 
+## Specification
+
+[docs/specification](docs/specification/01-overview.md) defines how the package is implemented, one
+part for each chapter, in enough detail to write it again.
+
 ## License
 
 Apache-2.0; see `LICENSE`. The firmware is a separate project with its own license (MPL-2.0).
