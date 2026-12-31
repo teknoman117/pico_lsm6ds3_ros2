@@ -340,7 +340,7 @@ this package. Its `imu` Compose profile runs `validation.launch.py` on the works
 no robot needed:
 
 ```bash
-docker/setup-env.sh workstation       # once: finds IMU_DEVICE
+docker/configure.sh --role workstation       # once: finds IMU_DEVICE
 docker compose -f docker/compose.workstation.yaml --profile imu up
 ```
 
